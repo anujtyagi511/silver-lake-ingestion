@@ -22,7 +22,7 @@ def priority_for(member):
         "open_gap_count": len(set(member.open_gaps or [])),
         "never_contacted": member.last_contact_at is None,
         "last_contact_at": member.last_contact_at.isoformat() if member.last_contact_at else None,
-        "tie_breaker": str(member.pk),
+        "tie_breaker": [member.mbr_id, member.source_feed.slug, str(member.pk)],
     }
 
 
@@ -47,6 +47,7 @@ def _has_exported_upsert(tenant, member):
     ).exists()
 
 
+@transaction.atomic
 def record_export_change(*, member, was_eligible=None, reason, event_key):
     """Append one event inside the caller's transaction; tenant row lock serializes sequences."""
     tenant = Tenant.objects.select_for_update().get(pk=member.tenant_id)
@@ -54,8 +55,7 @@ def record_export_change(*, member, was_eligible=None, reason, event_key):
     if existing:
         return existing
     eligible = contact_eligibility(member)["eligible_for_outreach"]
-    if was_eligible is None:
-        was_eligible = _has_exported_upsert(tenant, member)
+    was_eligible = bool(was_eligible) or _has_exported_upsert(tenant, member)
     if not eligible and not was_eligible:
         return None
     kind = OutreachExportEvent.Kind.UPSERT if eligible else OutreachExportEvent.Kind.TOMBSTONE
@@ -116,29 +116,37 @@ def decode_cursor(tenant, cursor):
 
 
 def export_page(*, tenant, cursor=None, limit=100):
-    cutoff = timezone.now() - timedelta(days=settings.OUTREACH_EXPORT_RETENTION_DAYS)
-    retained = OutreachExportEvent.objects.filter(tenant=tenant, created_at__gte=cutoff)
-    if cursor:
-        position, watermark = decode_cursor(tenant, cursor)
-        oldest = retained.order_by("sequence").values_list("sequence", flat=True).first()
-        if oldest is not None and position < oldest - 1:
-            raise ValueError("cursor_expired")
-    else:
-        position = 0
-        watermark = retained.order_by("-sequence").values_list("sequence", flat=True).first() or 0
-
-    events = list(retained.filter(
-        sequence__gt=position, sequence__lte=watermark,
-    ).order_by("sequence")[:limit])
-    results = []
-    for event in events:
-        if event.kind == OutreachExportEvent.Kind.UPSERT:
-            member = GoldenMember.objects.filter(pk=event.golden_member_id, tenant=tenant).select_related("care_manager").first()
-            if not member or not contact_eligibility(member)["eligible_for_outreach"]:
-                results.append(tombstone_payload(member, "currently_ineligible") if member else {"mbr_id": event.mbr_id, "deleted": True, "reason": "member_unavailable"})
-            else:
-                results.append(upsert_payload(member))
+    # Serialize the snapshot boundary with event writers. A writer that commits
+    # after this lock is released will be visible when the exhausted cursor is
+    # polled again, because its watermark is refreshed below.
+    with transaction.atomic():
+        tenant = Tenant.objects.select_for_update().get(pk=tenant.pk)
+        cutoff = timezone.now() - timedelta(days=settings.OUTREACH_EXPORT_RETENTION_DAYS)
+        retained = OutreachExportEvent.objects.filter(tenant=tenant, created_at__gte=cutoff)
+        current_watermark = retained.order_by("-sequence").values_list("sequence", flat=True).first() or 0
+        if cursor:
+            position, watermark = decode_cursor(tenant, cursor)
+            oldest = retained.order_by("sequence").values_list("sequence", flat=True).first()
+            if oldest is not None and position < oldest - 1:
+                raise ValueError("cursor_expired")
+            if position >= watermark:
+                watermark = current_watermark
         else:
-            results.append(event.payload)
-    next_position = events[-1].sequence if events else position
-    return results, encode_cursor(tenant, next_position, watermark)
+            position = 0
+            watermark = current_watermark
+
+        events = list(retained.filter(
+            sequence__gt=position, sequence__lte=watermark,
+        ).order_by("sequence")[:limit])
+        results = []
+        for event in events:
+            if event.kind == OutreachExportEvent.Kind.UPSERT:
+                member = GoldenMember.objects.filter(pk=event.golden_member_id, tenant=tenant).select_related("care_manager").first()
+                if not member or not contact_eligibility(member)["eligible_for_outreach"]:
+                    results.append(tombstone_payload(member, "currently_ineligible") if member else {"mbr_id": event.mbr_id, "deleted": True, "reason": "member_unavailable"})
+                else:
+                    results.append(upsert_payload(member))
+            else:
+                results.append(event.payload)
+        next_position = events[-1].sequence if events else position
+        return results, encode_cursor(tenant, next_position, watermark)

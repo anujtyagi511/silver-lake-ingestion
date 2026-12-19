@@ -7,6 +7,8 @@ def contact_eligibility(member):
     preferences = member.contact_prefs or {}
     provenance = member.field_provenance or {}
 
+    if member.retired_at is not None:
+        reasons.append("retired")
     if member.enrollment_status == GoldenMember.EnrollmentStatus.DECEASED:
         reasons.append("deceased")
     elif member.enrollment_status == GoldenMember.EnrollmentStatus.PENDING:

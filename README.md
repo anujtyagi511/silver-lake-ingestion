@@ -27,7 +27,7 @@ The service exposes `/healthz`, `/readyz`, authenticated aggregate `/status/`, a
 
 `GET /api/v1/outreach/export/` is a tenant-wide Flow export stream. It is disabled by default and requires a dedicated `flow_export` tenant membership; operator, care-manager, and agent memberships do not grant this permission. Enable it with `OUTREACH_EXPORT_ENABLED=true` only in the intended environment.
 
-Each upsert contains exactly `mbr_id`, `first_name`, `preferred_language`, `care_manager`, `open_gaps`, and `priority`. `mbr_id` is the immutable `GoldenMember.id` UUID, not the source feed's member identifier. `priority` contains the existing worklist components: risk tier, unique open-gap count, never-contacted flag, last-contact timestamp, and the immutable ID tie-breaker. Tombstones contain only `mbr_id`, `deleted`, and `reason`.
+Each upsert contains exactly `mbr_id`, `first_name`, `preferred_language`, `care_manager`, `open_gaps`, and `priority`. `mbr_id` is the immutable `GoldenMember.id` UUID, not the source feed's member identifier. `priority` contains the existing worklist components: risk tier, unique open-gap count, never-contacted flag, last-contact timestamp, and the worklist tie-break sequence (`mbr_id`, source slug, immutable golden ID). Tombstones contain only `mbr_id`, `deleted`, and `reason`.
 
 The PostgreSQL export ledger is tenant-scoped and ordered by a tenant sequence serialized through the tenant row lock. The response returns an opaque HMAC-signed tenant-bound cursor even at end-of-stream. Events are considered retained for 90 days. An expired cursor returns HTTP 410; the consumer must restart from a fresh export checkpoint and reconcile according to its own retention/recovery policy. The API re-checks current contact eligibility before returning every upsert, so a queued stale upsert becomes a tombstone rather than leaking an ineligible member.
 
@@ -37,7 +37,7 @@ Existing golden members can be bootstrapped without replaying source files:
 OUTREACH_EXPORT_ENABLED=true python manage.py bootstrap_outreach_export
 ```
 
-Ingestion merges and local contact-outcome projection updates append export events in the same database transaction. Source replay and idempotent outcome replay do not append duplicate export events. There is no merge-retirement workflow in this service, so merge tombstones are not claimed as implemented.
+Ingestion merges and local contact-outcome projection updates append export events in the same database transaction. Source replay and idempotent outcome replay do not append duplicate export events. The internal `retire_merged_member` service can retire one already-resolved golden member transactionally and emit a `merged` tombstone; it does not perform identity matching or expose a merge endpoint. Retired members are excluded from lookup, worklists, and active export upserts.
 
 ## State diagrams
 

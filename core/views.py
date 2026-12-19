@@ -136,7 +136,7 @@ class MemberLookupView(NoStoreAPIView):
         membership = get_single_membership(request.user)
         if membership is None:
             return Response({"error": "ambiguous_or_missing_tenant_scope"}, status=403)
-        queryset = GoldenMember.objects.filter(tenant=membership.tenant)
+        queryset = GoldenMember.objects.filter(tenant=membership.tenant, retired_at__isnull=True)
         if membership.role != TenantMembership.Role.OPERATOR:
             if membership.care_manager_id is None:
                 return Response({"error": "care_manager_scope_required"}, status=403)
@@ -168,7 +168,7 @@ class MemberSearchView(NoStoreAPIView):
             if manager_name and manager_name != membership.care_manager.name:
                 return Response({"error": "care_manager_scope_forbidden"}, status=403)
             manager_name = membership.care_manager.name
-        queryset = GoldenMember.objects.filter(tenant=membership.tenant)
+        queryset = GoldenMember.objects.filter(tenant=membership.tenant, retired_at__isnull=True)
         if manager_name:
             queryset = queryset.filter(care_manager__name=manager_name)
         queryset = queryset.select_related("source_feed", "care_manager").order_by("mbr_id", "source_feed__slug", "id")

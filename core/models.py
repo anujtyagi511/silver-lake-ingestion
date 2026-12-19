@@ -165,6 +165,8 @@ class GoldenMember(TenantConsistencyMixin, models.Model):
     field_provenance = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    retired_at = models.DateTimeField(null=True, blank=True)
+    retirement_reason = models.CharField(max_length=32, blank=True)
 
     class Meta:
         constraints = [
@@ -176,6 +178,7 @@ class GoldenMember(TenantConsistencyMixin, models.Model):
             models.Index(fields=["tenant", "care_manager", "enrollment_status"]),
             models.Index(fields=["tenant", "enrollment_status", "risk_tier"]),
             models.Index(fields=["tenant", "care_manager", "risk_tier", "last_contact_at"]),
+            models.Index(fields=["tenant", "retired_at"]),
         ]
 
     def clean(self):

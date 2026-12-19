@@ -107,6 +107,7 @@ Current merged member projection used by lookup, search, eligibility, and workli
 - Care state: `risk_tier`, `open_gaps`, `care_manager_id`, `enrollment_status`
 - Contact projection: `last_contact_at`, `last_contact_outcome`, `contact_prefs`
 - Provenance: `field_provenance` JSON
+- Retirement: nullable `retired_at` and `retirement_reason`; retired members are excluded from active lookup, worklist, and export candidates
 - Unique identity: `(tenant_id, source_feed_id, mbr_id)`
 - Risk constraint: `risk_tier` is null or between 1 and 4
 - Indexes:
@@ -114,6 +115,7 @@ Current merged member projection used by lookup, search, eligibility, and workli
   - `(tenant_id, care_manager_id, enrollment_status)`
   - `(tenant_id, enrollment_status, risk_tier)`
   - `(tenant_id, care_manager_id, risk_tier, last_contact_at)`
+  - `(tenant_id, retired_at)`
 
 ### `core_claim`
 
