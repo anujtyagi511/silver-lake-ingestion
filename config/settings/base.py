@@ -13,6 +13,10 @@ def env_list(name, default=""):
     return [value.strip() for value in os.environ.get(name, default).split(",") if value.strip()]
 
 
+OUTREACH_EXPORT_ENABLED = env_bool("OUTREACH_EXPORT_ENABLED", False)
+OUTREACH_EXPORT_RETENTION_DAYS = int(os.environ.get("OUTREACH_EXPORT_RETENTION_DAYS", "90"))
+
+
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "unsafe-development-key-change-me")
 DEBUG = env_bool("DJANGO_DEBUG")
 ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")

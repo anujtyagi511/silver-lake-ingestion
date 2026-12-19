@@ -6,7 +6,7 @@ from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.db import connection
 from django.db import IntegrityError
-from django.test import TestCase, TransactionTestCase
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone as django_timezone
 from rest_framework.authtoken.models import Token
@@ -24,8 +24,10 @@ from .models import (
     SourceRecord,
     Tenant,
     TenantMembership,
+    OutreachExportEvent,
 )
 from .services.ingestion import ingest_payload
+from .services.export import bootstrap_export_events, record_export_change
 
 
 class PhaseOneTests(TestCase):
@@ -736,3 +738,86 @@ class OutcomeConcurrencyTests(TransactionTestCase):
             results = list(executor.map(write_once, range(2)))
         self.assertEqual(ContactOutcome.objects.filter(tenant=self.tenant).count(), 1)
         self.assertEqual(sorted(result.status for result in results), ["created", "replayed"])
+
+
+class OutreachExportTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.tenant = Tenant.objects.create(slug="export-alpha")
+        self.other_tenant = Tenant.objects.create(slug="export-beta")
+        self.feed = SourceFeed.objects.create(tenant=self.tenant, slug="northstar", display_name="Northstar")
+        self.manager = CareManager.objects.create(tenant=self.tenant, name="Export Manager")
+        self.user = User.objects.create_user(username="flow-export", password="invented-password")
+        TenantMembership.objects.create(user=self.user, tenant=self.tenant, role=TenantMembership.Role.FLOW_EXPORT)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.user).key}")
+
+    def make_member(self, mbr_id="export-member", **kwargs):
+        values = {
+            "tenant": self.tenant, "source_feed": self.feed, "care_manager": self.manager,
+            "mbr_id": mbr_id, "first_name": "Invented", "last_name": "Export",
+            "birth_year": 1980, "sex": "F", "phone": "5550007777", "preferred_language": "en",
+            "risk_tier": 3, "open_gaps": ["EED"],
+            "contact_prefs": {"do_not_contact": False, "phone": True, "sms": False},
+            "enrollment_status": "active",
+        }
+        values.update(kwargs)
+        return GoldenMember.objects.create(**values)
+
+    @override_settings(OUTREACH_EXPORT_ENABLED=True)
+    def test_export_has_exact_upsert_allowlist_and_no_store(self):
+        member = self.make_member()
+        bootstrap_export_events(self.tenant)
+        response = self.client.get(reverse("outreach-export"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "no-store")
+        self.assertEqual(set(response.json()["events"][0]), {
+            "mbr_id", "first_name", "preferred_language", "care_manager", "open_gaps", "priority",
+        })
+        self.assertEqual(response.json()["events"][0]["mbr_id"], str(member.pk))
+
+    @override_settings(OUTREACH_EXPORT_ENABLED=True)
+    def test_ineligible_members_never_export_and_transitions_emit_tombstones(self):
+        blocked = self.make_member(mbr_id="blocked", contact_prefs={"do_not_contact": True, "phone": True, "sms": False})
+        self.assertEqual(bootstrap_export_events(self.tenant), 0)
+        self.assertEqual(OutreachExportEvent.objects.count(), 0)
+        eligible = self.make_member(mbr_id="transition")
+        record_export_change(member=eligible, was_eligible=False, reason="bootstrap", event_key="bootstrap:transition")
+        eligible.contact_prefs = {"do_not_contact": True, "phone": True, "sms": False}
+        eligible.save(update_fields=["contact_prefs", "updated_at"])
+        record_export_change(member=eligible, was_eligible=True, reason="consent_revoked", event_key="change:transition:blocked")
+        response = self.client.get(reverse("outreach-export"))
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(any(event.get("deleted") for event in response.json()["events"]))
+        self.assertNotIn(str(blocked.pk), response.content.decode())
+
+    @override_settings(OUTREACH_EXPORT_ENABLED=True)
+    def test_current_ineligibility_rewrites_queued_upsert_to_tombstone(self):
+        member = self.make_member()
+        record_export_change(member=member, was_eligible=False, reason="bootstrap", event_key="bootstrap:queued")
+        member.enrollment_status = GoldenMember.EnrollmentStatus.DECEASED
+        member.save(update_fields=["enrollment_status", "updated_at"])
+        response = self.client.get(reverse("outreach-export"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["events"][0], {"mbr_id": str(member.pk), "deleted": True, "reason": "currently_ineligible"})
+
+    @override_settings(OUTREACH_EXPORT_ENABLED=True)
+    def test_bootstrap_is_idempotent_and_cursor_is_signed_and_tenant_bound(self):
+        self.make_member()
+        self.assertEqual(bootstrap_export_events(self.tenant), 1)
+        self.assertEqual(bootstrap_export_events(self.tenant), 0)
+        first = self.client.get(reverse("outreach-export"), {"limit": 1})
+        cursor = first.json()["next_cursor"]
+        end = self.client.get(reverse("outreach-export"), {"cursor": cursor, "limit": 1})
+        self.assertEqual(end.status_code, 200)
+        self.assertIn("next_cursor", end.json())
+        tampered = self.client.get(reverse("outreach-export"), {"cursor": cursor[:-1] + ("A" if cursor[-1] != "A" else "B")})
+        self.assertEqual(tampered.status_code, 400)
+
+    @override_settings(OUTREACH_EXPORT_ENABLED=False)
+    def test_feature_flag_and_dedicated_role_are_enforced(self):
+        self.assertEqual(self.client.get(reverse("outreach-export")).status_code, 404)
+        operator = User.objects.create_user(username="export-operator", password="invented-password")
+        TenantMembership.objects.create(user=operator, tenant=self.tenant, role=TenantMembership.Role.OPERATOR)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=operator).key}")
+        with self.settings(OUTREACH_EXPORT_ENABLED=True):
+            self.assertEqual(self.client.get(reverse("outreach-export")).status_code, 403)

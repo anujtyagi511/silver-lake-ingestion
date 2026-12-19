@@ -22,6 +22,15 @@ class IsMemberAccessRole(BasePermission):
         ).exists()
 
 
+class IsFlowExportRole(BasePermission):
+    message = "flow_export_authorization_required"
+
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and TenantMembership.objects.filter(
+            user=request.user, role=TenantMembership.Role.FLOW_EXPORT,
+        ).exists()
+
+
 def get_single_membership(user):
     memberships = list(
         TenantMembership.objects.filter(user=user)

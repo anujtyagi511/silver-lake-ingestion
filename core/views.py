@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import connection
 from django.http import JsonResponse
 from django.views import View
@@ -5,7 +6,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from core.models import CareManager, Claim, GoldenMember, IngestionRun, QuarantineRecord, SourceFeed, SourceRecord, TenantMembership
-from core.permissions import IsMemberAccessRole, IsTenantOperator, get_single_membership
+from core.permissions import IsFlowExportRole, IsMemberAccessRole, IsTenantOperator, get_single_membership
 from core.serializers import (
     MemberLookupRequestSerializer,
     MemberResponseSerializer,
@@ -13,12 +14,14 @@ from core.serializers import (
     MemberSearchResponseSerializer,
     WorklistMemberResponseSerializer,
     WorklistResponseSerializer,
+    OutreachExportResponseSerializer,
 )
 from core.serializers_outcomes import OutcomeRequestSerializer, OutcomeResponseSerializer
 from core.services.eligibility import contact_eligibility
 from core.services.ingestion import IngestionValidationError, ingest_payload
 from core.services.worklist import prioritized_members, scoped_worklist_queryset
 from core.services.outcomes import OutcomeWriteError, persist_outcome
+from core.services.export import export_page
 
 
 class HealthView(View):
@@ -252,3 +255,28 @@ class OutcomeView(NoStoreAPIView):
         except OutcomeWriteError as exc:
             return Response({"error": exc.code}, status=exc.status)
         return Response(OutcomeResponseSerializer(result.outcome).data, status=200)
+
+
+class OutreachExportView(NoStoreAPIView):
+    permission_classes = [IsFlowExportRole]
+
+    def get(self, request):
+        if not settings.OUTREACH_EXPORT_ENABLED:
+            return Response({"error": "outreach_export_disabled"}, status=404)
+        membership = get_single_membership(request.user)
+        if membership is None or membership.role != TenantMembership.Role.FLOW_EXPORT:
+            return Response({"error": "ambiguous_or_missing_tenant_scope"}, status=403)
+        try:
+            limit = min(max(int(request.query_params.get("limit", "100")), 1), 500)
+        except ValueError:
+            return Response({"error": "invalid_request"}, status=400)
+        try:
+            events, next_cursor = export_page(
+                tenant=membership.tenant,
+                cursor=request.query_params.get("cursor"),
+                limit=limit,
+            )
+        except ValueError as exc:
+            return Response({"error": str(exc)}, status=410 if str(exc) == "cursor_expired" else 400)
+        data = {"events": events, "next_cursor": next_cursor, "has_more": len(events) == limit}
+        return Response(OutreachExportResponseSerializer(data).data)

@@ -60,6 +60,7 @@ class TenantMembership(TenantConsistencyMixin, models.Model):
         OPERATOR = "operator", "Operator"
         CARE_MANAGER = "care_manager", "Care manager"
         AGENT = "agent", "Agent"
+        FLOW_EXPORT = "flow_export", "Flow export"
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="tenant_memberships")
     tenant = models.ForeignKey(Tenant, on_delete=models.PROTECT, related_name="memberships")
@@ -282,3 +283,31 @@ class QuarantineRecord(TenantConsistencyMixin, models.Model):
             raise ValidationError({"ingestion_run": "Ingestion run must belong to the quarantine tenant."})
         if self.source_feed_id and self.source_feed.tenant_id != self.tenant_id:
             raise ValidationError({"source_feed": "Source feed must belong to the quarantine tenant."})
+
+
+class OutreachExportEvent(TenantConsistencyMixin, models.Model):
+    class Kind(models.TextChoices):
+        UPSERT = "upsert", "Upsert"
+        TOMBSTONE = "tombstone", "Tombstone"
+
+    tenant = models.ForeignKey(Tenant, on_delete=models.PROTECT, related_name="outreach_export_events")
+    sequence = models.BigIntegerField()
+    event_key = models.CharField(max_length=160)
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    golden_member_id = models.UUIDField(null=True, blank=True)
+    mbr_id = models.CharField(max_length=160)
+    payload = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "sequence"], name="unique_export_sequence_per_tenant"),
+            models.UniqueConstraint(fields=["tenant", "event_key"], name="unique_export_event_key_per_tenant"),
+        ]
+        indexes = [models.Index(fields=["tenant", "sequence"]), models.Index(fields=["tenant", "created_at"])]
+
+    def clean(self):
+        if self.golden_member_id:
+            member = GoldenMember.objects.filter(pk=self.golden_member_id).first()
+            if member and member.tenant_id != self.tenant_id:
+                raise ValidationError({"golden_member_id": "Member must belong to the event tenant."})
