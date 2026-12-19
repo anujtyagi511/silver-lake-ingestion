@@ -1,0 +1,118 @@
+{
+  "info": {
+    "name": "Silver Lake Ingestion API",
+    "description": "Safe API collection for the deployed Django/DRF service. Set tokens locally; no credentials are included.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "base_url", "value": "https://silver-lake-ingestion-production.up.railway.app" },
+    { "key": "operator_token", "value": "" },
+    { "key": "care_manager_token", "value": "" },
+    { "key": "mbr_id", "value": "replace-with-authorized-member-id" },
+    { "key": "source", "value": "northstar" },
+    { "key": "care_manager", "value": "" },
+    { "key": "idempotency_key", "value": "postman-invented-key" }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "request": { "method": "GET", "url": "{{base_url}}/healthz" }
+    },
+    {
+      "name": "Readiness",
+      "request": { "method": "GET", "url": "{{base_url}}/readyz" }
+    },
+    {
+      "name": "Obtain token",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{\n  \"username\": \"replace-locally\",\n  \"password\": \"replace-locally\"\n}" },
+        "url": "{{base_url}}/api/token/"
+      }
+    },
+    {
+      "name": "Protected ping",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Token {{operator_token}}" }],
+        "url": "{{base_url}}/api/v1/ping/"
+      }
+    },
+    {
+      "name": "Aggregate status",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Token {{operator_token}}" }],
+        "url": "{{base_url}}/status/"
+      }
+    },
+    {
+      "name": "Ingest member or claim envelope",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Token {{operator_token}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"record_type\": \"member\",\n  \"source\": \"{{source}}\",\n  \"envelope\": {\n    \"replace_with\": \"validated source envelope\"\n  }\n}"
+        },
+        "url": "{{base_url}}/api/v1/ingest/"
+      }
+    },
+    {
+      "name": "Member lookup",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Token {{operator_token}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": { "mode": "raw", "raw": "{\n  \"mbr_id\": \"{{mbr_id}}\",\n  \"source\": \"{{source}}\"\n}" },
+        "url": "{{base_url}}/api/v1/members/lookup/"
+      }
+    },
+    {
+      "name": "Member search",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Token {{operator_token}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": { "mode": "raw", "raw": "{\n  \"care_manager\": \"{{care_manager}}\",\n  \"page\": 1,\n  \"page_size\": 25\n}" },
+        "url": "{{base_url}}/api/v1/members/search/"
+      }
+    },
+    {
+      "name": "Prioritized worklist",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Token {{operator_token}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": { "mode": "raw", "raw": "{\n  \"care_manager\": \"{{care_manager}}\",\n  \"page\": 1,\n  \"page_size\": 25\n}" },
+        "url": "{{base_url}}/api/v1/worklist/"
+      }
+    },
+    {
+      "name": "Persist contact outcome",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Token {{care_manager_token}}" },
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Idempotency-Key", "value": "{{idempotency_key}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"mbr_id\": \"{{mbr_id}}\",\n  \"source\": \"{{source}}\",\n  \"outcome\": \"voicemail\",\n  \"occurred_at\": \"2026-01-05T12:00:00Z\",\n  \"channel\": \"phone\"\n}"
+        },
+        "url": "{{base_url}}/api/v1/outcomes/"
+      }
+    }
+  ]
+}

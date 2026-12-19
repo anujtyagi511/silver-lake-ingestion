@@ -84,12 +84,14 @@ class StatusView(NoStoreAPIView):
             return Response({"error": "ambiguous_or_missing_tenant_scope"}, status=403)
         tenant = membership.tenant
         last_run = IngestionRun.objects.filter(tenant=tenant).order_by("-started_at").first()
+        eligible_worklist_count = len(prioritized_members(GoldenMember.objects.filter(tenant=tenant)))
         return Response({
             "counts": {
                 "members": GoldenMember.objects.filter(tenant=tenant).count(),
                 "care_managers": CareManager.objects.filter(tenant=tenant).count(),
                 "claims": Claim.objects.filter(tenant=tenant).count(),
                 "outcomes": tenant.contact_outcomes.count(),
+                "eligible_worklist_members": eligible_worklist_count,
                 "ingestion_runs": IngestionRun.objects.filter(tenant=tenant).count(),
                 "quarantine_records": QuarantineRecord.objects.filter(tenant=tenant).count(),
             },
