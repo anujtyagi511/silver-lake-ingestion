@@ -240,6 +240,17 @@ class IngestionServiceTests(TestCase):
         self.assertEqual(second.duplicate, 1)
         self.assertEqual(Claim.objects.count(), 1)
 
+    def test_conflicting_opt_out_stays_blocked_and_is_audited(self):
+        first = self.member_row(contact_at="2026-01-02T12:00:00+00:00")
+        ingest_payload(tenant=self.tenant, source=self.feed, record_type=SourceRecord.RecordType.MEMBER, payload=self.member_envelope([first]))
+        conflicting = self.member_row(contact_at="2026-01-03T12:00:00+00:00")
+        conflicting["contact_prefs"]["do_not_contact"] = True
+        ingest_payload(tenant=self.tenant, source=self.feed, record_type=SourceRecord.RecordType.MEMBER, payload=self.member_envelope([conflicting]))
+        member = GoldenMember.objects.get(tenant=self.tenant, mbr_id="invented-100")
+        self.assertTrue(member.contact_prefs["do_not_contact"])
+        self.assertEqual(member.field_provenance["contact_prefs"]["resolution"], "pending")
+        self.assertTrue(any("contact_prefs.do_not_contact" in str(audit.changed_fields) for audit in MergeAudit.objects.filter(member=member)))
+
     def test_same_identity_isolated_by_tenant(self):
         payload = self.member_envelope([self.member_row(mbr_id="shared-id")])
         ingest_payload(tenant=self.tenant, source=self.feed, record_type=SourceRecord.RecordType.MEMBER, payload=payload)

@@ -228,6 +228,19 @@ def _apply_member(tenant, source, record, normalized):
     provenance = member.field_provenance or {}
     changed = {}
     conflicts = {}
+    current_prefs = dict(member.contact_prefs or {})
+    incoming_prefs = dict(normalized.get("contact_prefs") or {})
+    preference_conflict = (
+        isinstance(current_prefs.get("do_not_contact"), bool)
+        and isinstance(incoming_prefs.get("do_not_contact"), bool)
+        and current_prefs["do_not_contact"] != incoming_prefs["do_not_contact"]
+    )
+    if preference_conflict:
+        conflicts["contact_prefs.do_not_contact"] = {
+            "existing": current_prefs["do_not_contact"],
+            "incoming": incoming_prefs["do_not_contact"],
+            "resolution": "pending",
+        }
     fields = ("first_name", "last_name", "birth_year", "sex", "phone", "preferred_language", "risk_tier", "open_gaps", "care_manager", "last_contact_at", "last_contact_outcome", "contact_prefs", "enrollment_status")
     for field in fields:
         value = normalized[field]
@@ -244,7 +257,10 @@ def _apply_member(tenant, source, record, normalized):
         if field == "contact_prefs":
             current = dict(member.contact_prefs or {})
             incoming = dict(value)
-            if current.get("do_not_contact") is True:
+            if preference_conflict:
+                incoming["do_not_contact"] = True
+                allow = True
+            elif current.get("do_not_contact") is True:
                 incoming["do_not_contact"] = True
             value = {**current, **incoming}
         if field == "enrollment_status" and member.enrollment_status == GoldenMember.EnrollmentStatus.DECEASED:
@@ -254,6 +270,13 @@ def _apply_member(tenant, source, record, normalized):
             setattr(member, field, value)
             changed[field] = value
             provenance[field] = {"source": source.slug, "fingerprint": record.fingerprint, "effective_at": incoming_time.isoformat(), "tie_key": fingerprint({"record": record.fingerprint, "field": field})}
+    if preference_conflict:
+        changed["contact_prefs"] = dict(member.contact_prefs or {})
+        provenance["contact_prefs"] = {
+            **provenance.get("contact_prefs", {}),
+            "conflict": "do_not_contact",
+            "resolution": "pending",
+        }
     if conflicts:
         changed["__conflicts__"] = conflicts
     if changed:
