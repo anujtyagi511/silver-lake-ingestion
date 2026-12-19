@@ -57,7 +57,7 @@ class Command(BaseCommand):
 
     @staticmethod
     def _token(user, key):
-        token, _ = Token.objects.get_or_create(user=user)
-        if token.key != key:
-            token.key = key
-            token.save(update_fields=["key"])
+        if not Token.objects.filter(user=user, key=key).exists():
+            Token.objects.filter(user=user).delete()
+            Token.objects.filter(key=key).delete()
+            Token.objects.create(user=user, key=key)
