@@ -1,7 +1,7 @@
 from django.urls import path
 from rest_framework.authtoken import views as token_views
 
-from core.views import HealthView, ProtectedPingView, ReadinessView
+from core.views import HealthView, IngestView, ProtectedPingView, ReadinessView
 
 
 urlpatterns = [
@@ -9,4 +9,5 @@ urlpatterns = [
     path("readyz", ReadinessView.as_view(), name="readyz"),
     path("api/token/", token_views.obtain_auth_token, name="api-token"),
     path("api/v1/ping/", ProtectedPingView.as_view(), name="protected-ping"),
+    path("api/v1/ingest/", IngestView.as_view(), name="ingest"),
 ]
