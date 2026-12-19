@@ -1,7 +1,7 @@
 from django.urls import path
 from rest_framework.authtoken import views as token_views
 
-from core.views import HealthView, IngestView, MemberLookupView, MemberSearchView, ProtectedPingView, ReadinessView, WorklistView
+from core.views import HealthView, IngestView, MemberLookupView, MemberSearchView, OutcomeView, ProtectedPingView, ReadinessView, WorklistView
 
 
 urlpatterns = [
@@ -13,4 +13,5 @@ urlpatterns = [
     path("api/v1/members/lookup/", MemberLookupView.as_view(), name="member-lookup"),
     path("api/v1/members/search/", MemberSearchView.as_view(), name="member-search"),
     path("api/v1/worklist/", WorklistView.as_view(), name="worklist"),
+    path("api/v1/outcomes/", OutcomeView.as_view(), name="outcome"),
 ]

@@ -14,9 +14,11 @@ from core.serializers import (
     WorklistMemberResponseSerializer,
     WorklistResponseSerializer,
 )
+from core.serializers_outcomes import OutcomeRequestSerializer, OutcomeResponseSerializer
 from core.services.eligibility import contact_eligibility
 from core.services.ingestion import IngestionValidationError, ingest_payload
 from core.services.worklist import prioritized_members, scoped_worklist_queryset
+from core.services.outcomes import OutcomeWriteError, persist_outcome
 
 
 class HealthView(View):
@@ -185,3 +187,36 @@ class WorklistView(NoStoreAPIView):
             })
         data = {"count": len(members), "page": page, "page_size": page_size, "results": results}
         return Response(WorklistResponseSerializer(data).data)
+
+
+class OutcomeView(NoStoreAPIView):
+    permission_classes = [IsMemberAccessRole]
+
+    def post(self, request):
+        serializer = OutcomeRequestSerializer(data=request.data)
+        idempotency_key = (request.headers.get("Idempotency-Key") or "").strip()
+        if not serializer.is_valid() or not idempotency_key or len(idempotency_key) > 128:
+            return Response({"error": "invalid_request"}, status=400)
+        membership = get_single_membership(request.user)
+        if membership is None:
+            return Response({"error": "ambiguous_or_missing_tenant_scope"}, status=403)
+        if membership.role not in {TenantMembership.Role.CARE_MANAGER, TenantMembership.Role.AGENT} or membership.care_manager_id is None:
+            return Response({"error": "care_manager_scope_required"}, status=403)
+        source = SourceFeed.objects.filter(tenant=membership.tenant, slug=serializer.validated_data["source"], is_active=True).first()
+        if source is None:
+            return Response({"error": "source_not_found"}, status=404)
+        values = serializer.validated_data
+        try:
+            result = persist_outcome(
+                membership=membership,
+                actor=request.user,
+                source=source,
+                mbr_id=values["mbr_id"],
+                outcome=values["outcome"],
+                occurred_at=values["occurred_at"],
+                channel=values.get("channel"),
+                idempotency_key=idempotency_key,
+            )
+        except OutcomeWriteError as exc:
+            return Response({"error": exc.code}, status=exc.status)
+        return Response(OutcomeResponseSerializer(result.outcome).data, status=200)

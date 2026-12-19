@@ -113,6 +113,7 @@ class ModelTests(TestCase):
         member.save()
         self.assertIsNone(GoldenMember.objects.get(pk=member.pk).last_contact_at)
         member = GoldenMember.objects.get(pk=member.pk)
+        actor = User.objects.create_user(username="timezone-outcome-actor", password="invented-password")
 
         occurred_at = datetime(2026, 1, 2, 12, 30, tzinfo=timezone.utc)
         outcome = ContactOutcome.objects.create(
@@ -123,22 +124,24 @@ class ModelTests(TestCase):
             event_key="event-invented-001",
             idempotency_key="request-invented-001",
             payload_fingerprint="a" * 64,
+            actor=actor,
         )
         self.assertTrue(django_timezone.is_aware(outcome.occurred_at))
 
     def test_idempotency_and_fingerprint_constraints(self):
         member = self.member()
         member.save()
+        actor = User.objects.create_user(username="outcome-actor", password="invented-password")
         ContactOutcome.objects.create(
             tenant=self.tenant, member=member, occurred_at=django_timezone.now(),
             outcome=GoldenMember.ContactOutcome.REACHED, event_key="event-invented-002",
-            idempotency_key="request-invented-002", payload_fingerprint="b" * 64,
+            idempotency_key="request-invented-002", payload_fingerprint="b" * 64, actor=actor,
         )
         with self.assertRaises(IntegrityError):
             ContactOutcome.objects.create(
                 tenant=self.tenant, member=member, occurred_at=django_timezone.now(),
                 outcome=GoldenMember.ContactOutcome.REACHED, event_key="event-invented-003",
-                idempotency_key="request-invented-002", payload_fingerprint="c" * 64,
+                idempotency_key="request-invented-002", payload_fingerprint="c" * 64, actor=actor,
             )
 
     def test_claim_can_be_unmatched_but_cannot_cross_tenant(self):
@@ -517,3 +520,178 @@ class WorklistApiTests(TestCase):
         invalid = self.post_worklist({"page": 0, "page_size": 100})
         self.assertEqual(invalid.status_code, 400)
         self.assertEqual(invalid.json(), {"error": "invalid_request"})
+
+
+class OutcomeApiTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.tenant = Tenant.objects.create(slug="outcome-alpha")
+        self.other_tenant = Tenant.objects.create(slug="outcome-beta")
+        self.feed = SourceFeed.objects.create(tenant=self.tenant, slug="northstar", display_name="Northstar")
+        self.other_feed = SourceFeed.objects.create(tenant=self.other_tenant, slug="northstar", display_name="Northstar")
+        self.manager = CareManager.objects.create(tenant=self.tenant, name="Outcome Manager")
+        self.other_manager = CareManager.objects.create(tenant=self.tenant, name="Other Outcome Manager")
+        self.other_tenant_manager = CareManager.objects.create(tenant=self.other_tenant, name="Other Tenant Manager")
+        self.user = User.objects.create_user(username="outcome-user", password="invented-password")
+        TenantMembership.objects.create(user=self.user, tenant=self.tenant, role=TenantMembership.Role.CARE_MANAGER, care_manager=self.manager)
+        self.token = Token.objects.create(user=self.user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.token.key}")
+        self.member = GoldenMember.objects.create(
+            tenant=self.tenant, source_feed=self.feed, care_manager=self.manager, mbr_id="outcome-member",
+            first_name="Invented", last_name="Outcome", birth_year=1980, sex="F", phone="5550003333",
+            preferred_language="en", risk_tier=3, open_gaps=["EED"],
+            contact_prefs={"do_not_contact": False, "phone": True, "sms": False}, enrollment_status="active",
+        )
+
+    def post_outcome(self, *, key="outcome-key-1", occurred_at="2026-01-05T12:00:00-05:00", outcome="reached", channel="phone", client=None, mbr_id="outcome-member", source="northstar"):
+        client = client or self.client
+        payload = {"mbr_id": mbr_id, "source": source, "outcome": outcome, "occurred_at": occurred_at, "channel": channel}
+        return client.post(reverse("outcome"), payload, format="json", HTTP_IDEMPOTENCY_KEY=key)
+
+    def test_success_persists_projection_provenance_audit_and_no_gap_closure(self):
+        response = self.post_outcome()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "no-store")
+        payload = response.json()
+        self.assertEqual(payload["status"], "created")
+        self.assertEqual(ContactOutcome.objects.count(), 1)
+        self.assertEqual(str(ContactOutcome.objects.get().pk), payload["id"])
+        member = GoldenMember.objects.get(pk=self.member.pk)
+        self.assertEqual(member.last_contact_outcome, "reached")
+        self.assertEqual(member.last_contact_at.isoformat(), "2026-01-05T17:00:00+00:00")
+        self.assertEqual(member.open_gaps, ["EED"])
+        self.assertTrue(member.field_provenance["last_contact_at"]["source"] == "local")
+        self.assertEqual(MergeAudit.objects.filter(member=member).count(), 1)
+
+    def test_same_key_same_payload_replays_and_conflicting_payload_is_409(self):
+        first = self.post_outcome()
+        replay = self.post_outcome()
+        conflict = self.post_outcome(outcome="no_answer")
+        self.assertEqual(first.json()["status"], "created")
+        self.assertEqual(replay.json()["status"], "replayed")
+        self.assertEqual(first.json()["id"], replay.json()["id"])
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json(), {"error": "idempotency_key_conflict"})
+        self.assertEqual(ContactOutcome.objects.count(), 1)
+
+    def test_distinct_late_and_equal_timestamp_events_are_preserved(self):
+        self.assertEqual(self.post_outcome(key="newer", occurred_at="2026-01-05T12:00:00+00:00").status_code, 200)
+        self.assertEqual(self.post_outcome(key="older", occurred_at="2026-01-04T12:00:00+00:00", outcome="voicemail").status_code, 200)
+        self.assertEqual(self.post_outcome(key="equal", occurred_at="2026-01-05T12:00:00+00:00", outcome="no_answer").status_code, 200)
+        self.assertEqual(ContactOutcome.objects.count(), 3)
+        self.assertEqual(GoldenMember.objects.get(pk=self.member.pk).last_contact_at.isoformat(), "2026-01-05T12:00:00+00:00")
+
+    def test_replay_is_acknowledged_after_member_becomes_ineligible(self):
+        first = self.post_outcome()
+        self.assertEqual(first.status_code, 200)
+        self.member.contact_prefs = {"do_not_contact": True, "phone": True, "sms": False}
+        self.member.save()
+        replay = self.post_outcome()
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json()["status"], "replayed")
+        self.assertEqual(ContactOutcome.objects.count(), 1)
+
+    def test_wrong_number_blocks_worklist_after_successful_outcome(self):
+        before = self.client.post(reverse("worklist"), {"care_manager": "Outcome Manager", "page": 1, "page_size": 50}, format="json")
+        self.assertEqual(before.json()["count"], 1)
+        response = self.post_outcome(outcome="wrong_number")
+        self.assertEqual(response.status_code, 200)
+        after = self.client.post(reverse("worklist"), {"care_manager": "Outcome Manager", "page": 1, "page_size": 50}, format="json")
+        self.assertEqual(after.json()["count"], 0)
+
+    def test_blocked_channel_and_assignment_are_denied(self):
+        self.member.contact_prefs = {"do_not_contact": False, "phone": False, "sms": True}
+        self.member.save()
+        blocked = self.post_outcome(channel="phone")
+        self.assertEqual(blocked.status_code, 400)
+        self.assertEqual(blocked.json(), {"error": "channel_not_allowed"})
+        self.member.contact_prefs = {"do_not_contact": False, "phone": True, "sms": False}
+        self.member.care_manager = self.other_manager
+        self.member.save()
+        unauthorized = self.post_outcome(key="assignment-key")
+        self.assertEqual(unauthorized.status_code, 404)
+        self.assertEqual(unauthorized.json(), {"error": "member_not_found"})
+
+    def test_cross_tenant_and_operator_attempts_are_denied(self):
+        other = GoldenMember.objects.create(
+            tenant=self.other_tenant, source_feed=self.other_feed, care_manager=self.other_tenant_manager, mbr_id="other-member",
+            first_name="Invented", last_name="Other", birth_year=1980, sex="F", phone="5550004444",
+            preferred_language="en", risk_tier=2, open_gaps=["EED"],
+            contact_prefs={"do_not_contact": False, "phone": True, "sms": False}, enrollment_status="active",
+        )
+        cross_tenant = self.post_outcome(key="cross-tenant", mbr_id=other.mbr_id)
+        self.assertEqual(cross_tenant.status_code, 404)
+        operator = User.objects.create_user(username="outcome-operator", password="invented-password")
+        TenantMembership.objects.create(user=operator, tenant=self.tenant, role=TenantMembership.Role.OPERATOR)
+        operator_client = APIClient()
+        operator_client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=operator).key}")
+        denied = self.post_outcome(key="operator-key", client=operator_client)
+        self.assertEqual(denied.status_code, 403)
+
+    def test_older_source_export_does_not_overwrite_newer_local_state(self):
+        self.assertEqual(self.post_outcome(occurred_at="2026-01-05T12:00:00+00:00").status_code, 200)
+        old_row = {
+            "mbr_id": "outcome-member", "first_name": "Invented", "last_name": "Outcome", "birth_year": 1980,
+            "sex": "F", "phone": "5550003333", "preferred_language": "en", "risk_tier": 3,
+            "open_gaps": ["EED"], "care_manager": "Outcome Manager", "last_contact_at": "2026-01-04T12:00:00+00:00",
+            "last_contact_outcome": "voicemail", "contact_prefs": {"do_not_contact": False, "phone": True, "sms": False},
+            "enrollment_status": "active",
+        }
+        envelope = {"snapshot_date": "2026-01-04", "page": 1, "page_size": 1, "total_pages": 1, "next_page": None, "data": [old_row]}
+        ingest_payload(tenant=self.tenant, source=self.feed, record_type=SourceRecord.RecordType.MEMBER, payload=envelope)
+        member = GoldenMember.objects.get(pk=self.member.pk)
+        self.assertEqual(member.last_contact_outcome, "reached")
+        self.assertEqual(member.last_contact_at.isoformat(), "2026-01-05T12:00:00+00:00")
+
+    def test_failure_during_audit_rolls_back_outcome_and_projection(self):
+        from core.services.outcomes import persist_outcome
+
+        membership = TenantMembership.objects.get(user=self.user, tenant=self.tenant)
+        with patch("core.services.outcomes.MergeAudit.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                persist_outcome(
+                    membership=membership, actor=self.user, source=self.feed, mbr_id=self.member.mbr_id,
+                    outcome="reached", occurred_at=datetime(2026, 1, 5, 12, tzinfo=timezone.utc),
+                    channel="phone", idempotency_key="rollback-key",
+                )
+        self.assertEqual(ContactOutcome.objects.count(), 0)
+        member = GoldenMember.objects.get(pk=self.member.pk)
+        self.assertIsNone(member.last_contact_at)
+        self.assertIsNone(member.last_contact_outcome)
+
+
+class OutcomeConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        self.tenant = Tenant.objects.create(slug="outcome-concurrency")
+        self.feed = SourceFeed.objects.create(tenant=self.tenant, slug="northstar", display_name="Northstar")
+        self.manager = CareManager.objects.create(tenant=self.tenant, name="Concurrency Manager")
+        self.user = User.objects.create_user(username="concurrency-outcome", password="invented-password")
+        self.membership = TenantMembership.objects.create(user=self.user, tenant=self.tenant, role=TenantMembership.Role.CARE_MANAGER, care_manager=self.manager)
+        self.member = GoldenMember.objects.create(
+            tenant=self.tenant, source_feed=self.feed, care_manager=self.manager, mbr_id="concurrent-outcome",
+            first_name="Invented", last_name="Concurrent", birth_year=1980, sex="F", phone="5550005555",
+            preferred_language="en", risk_tier=2, open_gaps=["EED"],
+            contact_prefs={"do_not_contact": False, "phone": True, "sms": False}, enrollment_status="active",
+        )
+
+    def test_concurrent_same_key_creates_one_outcome(self):
+        from core.services.outcomes import persist_outcome
+
+        def write_once(_):
+            try:
+                membership = TenantMembership.objects.select_related("tenant", "care_manager").get(pk=self.membership.pk)
+                actor = User.objects.get(pk=self.user.pk)
+                return persist_outcome(
+                    membership=membership, actor=actor, source=self.feed, mbr_id=self.member.mbr_id,
+                    outcome="reached", occurred_at=datetime(2026, 1, 5, 12, tzinfo=timezone.utc), channel="phone",
+                    idempotency_key="concurrent-key",
+                )
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(write_once, range(2)))
+        self.assertEqual(ContactOutcome.objects.filter(tenant=self.tenant).count(), 1)
+        self.assertEqual(sorted(result.status for result in results), ["created", "replayed"])

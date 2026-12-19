@@ -194,6 +194,7 @@ class ContactOutcome(TenantConsistencyMixin, models.Model):
     channel = models.CharField(max_length=32, blank=True)
     actor = models.ForeignKey(User, on_delete=models.PROTECT, null=True, blank=True, related_name="contact_outcomes")
     origin = models.CharField(max_length=32, default="local")
+    operation = models.CharField(max_length=32, default="contact_outcome")
     event_key = models.CharField(max_length=128)
     idempotency_key = models.CharField(max_length=128, null=True, blank=True)
     payload_fingerprint = models.CharField(max_length=64)
@@ -202,7 +203,8 @@ class ContactOutcome(TenantConsistencyMixin, models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["tenant", "event_key"], name="unique_tenant_contact_event"),
-            models.UniqueConstraint(fields=["tenant", "idempotency_key"], condition=Q(idempotency_key__isnull=False), name="unique_tenant_contact_idempotency_key"),
+            models.UniqueConstraint(fields=["tenant", "actor", "operation", "idempotency_key"], condition=Q(idempotency_key__isnull=False), name="unique_tenant_contact_idempotency_key"),
+            models.CheckConstraint(condition=Q(idempotency_key__isnull=True) | Q(actor__isnull=False), name="contact_idempotency_requires_actor"),
         ]
         indexes = [models.Index(fields=["tenant", "member", "-occurred_at"]), models.Index(fields=["tenant", "-created_at"])]
 
