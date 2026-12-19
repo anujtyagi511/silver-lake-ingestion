@@ -20,9 +20,12 @@ class Command(BaseCommand):
         with transaction.atomic():
             tenant = Tenant.objects.get(slug=options["tenant_slug"])
             source = SourceFeed.objects.get(tenant=tenant, slug=options["source_slug"])
-            member = GoldenMember.objects.select_for_update().get(
+            member = GoldenMember.objects.select_for_update().filter(
                 tenant=tenant, source_feed=source, mbr_id=options["mbr_id"],
-            )
+            ).first()
+            if member is None:
+                self.stdout.write(self.style.SUCCESS("targeted member cleanup already complete"))
+                return
             MergeAudit.objects.filter(tenant=tenant, member=member).delete()
             ContactOutcome.objects.filter(tenant=tenant, member=member).delete()
             Claim.objects.filter(tenant=tenant, member=member).delete()
