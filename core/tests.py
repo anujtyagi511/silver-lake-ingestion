@@ -80,9 +80,11 @@ class PhaseOneTests(TestCase):
         payload = response.json()
         self.assertEqual(set(payload), {"counts", "last_ingestion"})
         self.assertEqual(set(payload["counts"]), {
-            "members", "care_managers", "claims", "outcomes", "ingestion_runs", "quarantine_records",
+            "members", "care_managers", "claims", "outcomes", "eligible_worklist_members",
+            "ingestion_runs", "quarantine_records",
         })
         self.assertEqual(payload["counts"]["members"], 1)
+        self.assertEqual(payload["counts"]["eligible_worklist_members"], 1)
         self.assertEqual(payload["last_ingestion"]["status"], "completed")
         self.assertNotIn("status-member", response.content.decode())
 
