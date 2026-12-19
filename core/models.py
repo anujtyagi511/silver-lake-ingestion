@@ -155,7 +155,7 @@ class GoldenMember(TenantConsistencyMixin, models.Model):
     phone = models.CharField(max_length=64, blank=True)
     preferred_language = models.CharField(max_length=32)
     risk_tier = models.PositiveSmallIntegerField(null=True, blank=True)
-    open_gaps = models.JSONField(default=list)
+    open_gaps = models.JSONField(default=list, blank=True)
     care_manager = models.ForeignKey(CareManager, on_delete=models.PROTECT, related_name="members", null=True, blank=True)
     last_contact_at = models.DateTimeField(null=True, blank=True)
     last_contact_outcome = models.CharField(max_length=32, choices=ContactOutcome.choices, null=True, blank=True)

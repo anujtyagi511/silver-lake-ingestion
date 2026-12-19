@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
@@ -419,3 +419,101 @@ class MemberApiTests(TestCase):
         response = self.client.post(reverse("member-lookup"), {"mbr_id": "secret-sentinel"}, format="json")
         self.assertEqual(response.status_code, 401)
         self.assertNotIn("secret-sentinel", response.content.decode())
+
+
+class WorklistApiTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.tenant = Tenant.objects.create(slug="worklist-alpha")
+        self.other_tenant = Tenant.objects.create(slug="worklist-beta")
+        self.feed = SourceFeed.objects.create(tenant=self.tenant, slug="northstar", display_name="Northstar")
+        self.other_feed = SourceFeed.objects.create(tenant=self.other_tenant, slug="northstar", display_name="Northstar")
+        self.manager_a = CareManager.objects.create(tenant=self.tenant, name="Worklist Manager A")
+        self.manager_b = CareManager.objects.create(tenant=self.tenant, name="Worklist Manager B")
+        self.other_manager = CareManager.objects.create(tenant=self.other_tenant, name="Worklist Manager Other")
+        user = User.objects.create_user(username="worklist-operator", password="invented-password")
+        TenantMembership.objects.create(user=user, tenant=self.tenant, role=TenantMembership.Role.OPERATOR)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=user).key}")
+
+    def make_member(self, *, mbr_id, manager=None, tenant=None, feed=None, risk=3, gaps=None, contact_at=None, status="active", prefs=None, phone="5550002222", outcome=None):
+        return GoldenMember.objects.create(
+            tenant=tenant or self.tenant,
+            source_feed=feed or self.feed,
+            care_manager=manager or self.manager_a,
+            mbr_id=mbr_id,
+            first_name="Invented",
+            last_name="Worklist",
+            birth_year=1982,
+            sex="F",
+            phone=phone,
+            preferred_language="en",
+            risk_tier=risk,
+            open_gaps=gaps if gaps is not None else ["EED"],
+            last_contact_at=contact_at,
+            last_contact_outcome=outcome,
+            contact_prefs=prefs or {"do_not_contact": False, "phone": True, "sms": False},
+            enrollment_status=status,
+        )
+
+    def post_worklist(self, body=None):
+        return self.client.post(reverse("worklist"), body or {"care_manager": "Worklist Manager A", "page": 1, "page_size": 100}, format="json")
+
+    def test_priority_risk_gap_never_contacted_oldest_and_stable_tie(self):
+        now = django_timezone.now()
+        self.make_member(mbr_id="priority-gap", risk=4, gaps=["EED", "BCS-E"], contact_at=now)
+        self.make_member(mbr_id="priority-never", risk=4, gaps=["EED"], contact_at=None)
+        self.make_member(mbr_id="priority-old", risk=4, gaps=["EED"], contact_at=now - timedelta(days=30))
+        self.make_member(mbr_id="priority-low-risk", risk=3, gaps=["EED", "BCS-E"], contact_at=None)
+        response = self.post_worklist()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([row["mbr_id"] for row in response.json()["results"]], [
+            "priority-gap", "priority-never", "priority-old", "priority-low-risk",
+        ])
+
+    def test_equal_priority_uses_stable_member_id(self):
+        self.make_member(mbr_id="tie-b", risk=2, gaps=["EED"], contact_at=None)
+        self.make_member(mbr_id="tie-a", risk=2, gaps=["EED"], contact_at=None)
+        response = self.post_worklist()
+        self.assertEqual([row["mbr_id"] for row in response.json()["results"]], ["tie-a", "tie-b"])
+
+    def test_ineligible_and_no_gap_members_are_excluded(self):
+        self.make_member(mbr_id="eligible", risk=3)
+        self.make_member(mbr_id="optout", prefs={"do_not_contact": True, "phone": True, "sms": False})
+        self.make_member(mbr_id="pending", status="pending")
+        self.make_member(mbr_id="deceased", status="deceased")
+        self.make_member(mbr_id="blank-phone", phone="")
+        self.make_member(mbr_id="wrong-number", outcome="wrong_number")
+        self.make_member(mbr_id="no-gap", gaps=[])
+        response = self.post_worklist()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["count"], 1)
+        self.assertEqual(response.json()["results"][0]["mbr_id"], "eligible")
+
+    def test_pagination_happens_after_eligibility_filtering(self):
+        self.make_member(mbr_id="aaa-ineligible", prefs={"do_not_contact": True, "phone": True, "sms": False})
+        self.make_member(mbr_id="zzz-eligible")
+        response = self.post_worklist({"care_manager": "Worklist Manager A", "page": 1, "page_size": 1})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["count"], 1)
+        self.assertEqual(response.json()["results"][0]["mbr_id"], "zzz-eligible")
+
+    def test_scope_cache_header_allowlist_and_tenant_isolation(self):
+        self.make_member(mbr_id="tenant-member")
+        self.make_member(tenant=self.other_tenant, feed=self.other_feed, manager=self.other_manager, mbr_id="other-tenant-member")
+        self.make_member(manager=self.manager_b, mbr_id="manager-b-member")
+        response = self.post_worklist()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "no-store")
+        payload = response.json()
+        self.assertNotIn("payload", str(payload))
+        self.assertNotIn("fingerprint", str(payload))
+        self.assertEqual([row["mbr_id"] for row in payload["results"]], ["tenant-member"])
+
+    def test_worklist_returns_allowed_channels_and_rejects_bad_pagination(self):
+        self.make_member(mbr_id="channel-member", prefs={"do_not_contact": False, "phone": True, "sms": True})
+        response = self.post_worklist({"page": 1, "page_size": 100})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["results"][0]["allowed_channels"], ["phone", "sms"])
+        invalid = self.post_worklist({"page": 0, "page_size": 100})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.json(), {"error": "invalid_request"})

@@ -41,3 +41,25 @@ class MemberSearchResponseSerializer(serializers.Serializer):
     page = serializers.IntegerField()
     page_size = serializers.IntegerField()
     results = MemberResponseSerializer(many=True)
+
+
+class WorklistMemberResponseSerializer(serializers.Serializer):
+    mbr_id = serializers.CharField()
+    source = serializers.CharField()
+    first_name = serializers.CharField()
+    last_name = serializers.CharField()
+    phone = serializers.CharField(allow_blank=True)
+    care_manager = serializers.CharField(allow_null=True)
+    risk_tier = serializers.IntegerField(allow_null=True)
+    open_gaps = serializers.ListField(child=serializers.CharField())
+    last_contact_at = serializers.DateTimeField(allow_null=True)
+    last_contact_outcome = serializers.CharField(allow_null=True, allow_blank=True)
+    eligible_for_outreach = serializers.BooleanField()
+    allowed_channels = serializers.ListField(child=serializers.CharField())
+
+
+class WorklistResponseSerializer(serializers.Serializer):
+    count = serializers.IntegerField()
+    page = serializers.IntegerField()
+    page_size = serializers.IntegerField()
+    results = WorklistMemberResponseSerializer(many=True)

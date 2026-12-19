@@ -11,9 +11,12 @@ from core.serializers import (
     MemberResponseSerializer,
     MemberSearchRequestSerializer,
     MemberSearchResponseSerializer,
+    WorklistMemberResponseSerializer,
+    WorklistResponseSerializer,
 )
 from core.services.eligibility import contact_eligibility
 from core.services.ingestion import IngestionValidationError, ingest_payload
+from core.services.worklist import prioritized_members, scoped_worklist_queryset
 
 
 class HealthView(View):
@@ -143,3 +146,42 @@ class MemberSearchView(NoStoreAPIView):
             "results": [member_response_data(member) for member in members],
         }
         return Response(MemberSearchResponseSerializer(data).data)
+
+
+class WorklistView(NoStoreAPIView):
+    permission_classes = [IsMemberAccessRole]
+
+    def post(self, request):
+        serializer = MemberSearchRequestSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"error": "invalid_request"}, status=400)
+        membership = get_single_membership(request.user)
+        if membership is None:
+            return Response({"error": "ambiguous_or_missing_tenant_scope"}, status=403)
+        queryset, scope_error = scoped_worklist_queryset(membership, serializer.validated_data.get("care_manager"))
+        if scope_error:
+            return Response({"error": scope_error}, status=403)
+        members = prioritized_members(queryset)
+        page = serializer.validated_data["page"]
+        page_size = serializer.validated_data["page_size"]
+        start = (page - 1) * page_size
+        page_members = members[start:start + page_size]
+        results = []
+        for member in page_members:
+            eligibility = contact_eligibility(member)
+            results.append({
+                "mbr_id": member.mbr_id,
+                "source": member.source_feed.slug,
+                "first_name": member.first_name,
+                "last_name": member.last_name,
+                "phone": member.phone,
+                "care_manager": member.care_manager.name if member.care_manager else None,
+                "risk_tier": member.risk_tier,
+                "open_gaps": member.open_gaps,
+                "last_contact_at": member.last_contact_at,
+                "last_contact_outcome": member.last_contact_outcome,
+                "eligible_for_outreach": eligibility["eligible_for_outreach"],
+                "allowed_channels": eligibility["allowed_channels"],
+            })
+        data = {"count": len(members), "page": page, "page_size": page_size, "results": results}
+        return Response(WorklistResponseSerializer(data).data)
