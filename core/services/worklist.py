@@ -10,6 +10,7 @@ from core.services.eligibility import contact_eligibility
 def database_worklist_candidates(queryset):
     """Apply conservative, indexed/JSON-backed prefilters before Python safety verification."""
     queryset = queryset.filter(
+        retired_at__isnull=True,
         enrollment_status=GoldenMember.EnrollmentStatus.ACTIVE,
         phone__gt="",
     ).filter(

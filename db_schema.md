@@ -107,6 +107,7 @@ Current merged member projection used by lookup, search, eligibility, and workli
 - Care state: `risk_tier`, `open_gaps`, `care_manager_id`, `enrollment_status`
 - Contact projection: `last_contact_at`, `last_contact_outcome`, `contact_prefs`
 - Provenance: `field_provenance` JSON
+- Retirement: nullable `retired_at` and `retirement_reason`; retired members are excluded from active lookup, worklist, and export candidates
 - Unique identity: `(tenant_id, source_feed_id, mbr_id)`
 - Risk constraint: `risk_tier` is null or between 1 and 4
 - Indexes:
@@ -114,6 +115,7 @@ Current merged member projection used by lookup, search, eligibility, and workli
   - `(tenant_id, care_manager_id, enrollment_status)`
   - `(tenant_id, enrollment_status, risk_tier)`
   - `(tenant_id, care_manager_id, risk_tier, last_contact_at)`
+  - `(tenant_id, retired_at)`
 
 ### `core_claim`
 
@@ -154,6 +156,21 @@ Accountable storage for invalid, ambiguous, or failed source rows.
 - `record_type`, `reason_code`, `safe_reference`
 - Optional `payload`, `review_status`, `created_at`
 - Indexes: `(tenant_id, review_status)`, `(tenant_id, created_at DESC)`
+
+### `core_outreachexportevent`
+
+Durable, ordered tenant event ledger for the Stage 3 Flow export.
+
+- `tenant_id`, tenant-scoped `sequence`, `event_key`
+- `kind` — `upsert` or `tombstone`
+- `golden_member_id` — immutable golden-member UUID when available
+- `mbr_id` — exported immutable golden-member ID string
+- `payload` — strictly allowlisted upsert or tombstone JSON
+- `created_at`
+- Unique: `(tenant_id, sequence)` and `(tenant_id, event_key)`
+- Indexes: `(tenant_id, sequence)`, `(tenant_id, created_at)`
+
+The tenant row is locked while assigning a sequence, so event-producing transactions serialize their committed order. Cursors are HMAC-signed with Django's secret key and include the tenant UUID, position, and high-water mark. The export service applies a 90-day retention window when reading events.
 
 ## Tenant integrity
 

@@ -8,6 +8,7 @@ from django.utils import timezone
 
 from core.models import ContactOutcome, GoldenMember, MergeAudit, SourceFeed, TenantMembership
 from core.services.eligibility import contact_eligibility
+from core.services.export import record_export_change
 
 
 class OutcomeWriteError(Exception):
@@ -137,7 +138,15 @@ def persist_outcome(*, membership, actor, source, mbr_id, outcome, occurred_at, 
                 return _response_event(existing.member, existing.member.source_feed, existing.outcome, existing.occurred_at, existing.channel, "replayed", existing.pk)
             raise OutcomeWriteError("idempotency_key_conflict")
 
+        was_exportable = contact_eligibility(member)["eligible_for_outreach"]
         changed = _update_projection(member, event, event_fingerprint)
+        if changed["projection_updated"]:
+            record_export_change(
+                member=member,
+                was_eligible=was_exportable,
+                reason="contact_outcome",
+                event_key=f"outcome-export:{event.pk}",
+            )
         MergeAudit.objects.create(
             tenant=tenant, member=member, decision_key=f"outcome:{event.pk}",
             changed_fields=changed, reason="local contact outcome",

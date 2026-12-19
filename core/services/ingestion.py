@@ -19,6 +19,8 @@ from core.models import (
     SourceRecord,
     Tenant,
 )
+from core.services.eligibility import contact_eligibility
+from core.services.export import record_export_change
 
 
 MEMBER_REQUIRED = {
@@ -201,7 +203,9 @@ def _apply_member(tenant, source, record, normalized):
     try:
         member = GoldenMember.objects.select_for_update().get(**identity)
         created = False
+        was_exportable = contact_eligibility(member)["eligible_for_outreach"]
     except GoldenMember.DoesNotExist:
+        was_exportable = False
         try:
             with transaction.atomic():
                 member = GoldenMember.objects.create(
@@ -221,6 +225,7 @@ def _apply_member(tenant, source, record, normalized):
         changed = {field: normalized[field] for field in ("first_name", "last_name", "birth_year", "sex", "phone", "preferred_language", "risk_tier", "open_gaps", "care_manager", "last_contact_at", "last_contact_outcome", "contact_prefs", "enrollment_status")}
         member.field_provenance = {field: {"source": source.slug, "fingerprint": record.fingerprint, "effective_at": _event_time({**normalized, "_snapshot_date": record.snapshot_date}).isoformat(), "tie_key": fingerprint({"record": record.fingerprint, "field": field})} for field in changed}
         member.save(update_fields=["field_provenance", "updated_at"])
+        record_export_change(member=member, was_eligible=False, reason="new_member", event_key=f"source:{record.fingerprint}")
         return member, True, False, changed
 
     normalized["_snapshot_date"] = record.snapshot_date
@@ -282,6 +287,12 @@ def _apply_member(tenant, source, record, normalized):
     if changed:
         member.field_provenance = provenance
         member.save()
+        record_export_change(
+            member=member,
+            was_eligible=was_exportable,
+            reason="eligibility_changed" if was_exportable and not contact_eligibility(member)["eligible_for_outreach"] else "source_merge",
+            event_key=f"source:{record.fingerprint}",
+        )
     return member, bool(changed), not bool(changed), changed
 
 

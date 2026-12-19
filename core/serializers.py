@@ -63,3 +63,9 @@ class WorklistResponseSerializer(serializers.Serializer):
     page = serializers.IntegerField()
     page_size = serializers.IntegerField()
     results = WorklistMemberResponseSerializer(many=True)
+
+
+class OutreachExportResponseSerializer(serializers.Serializer):
+    events = serializers.ListField(child=serializers.DictField())
+    next_cursor = serializers.CharField()
+    has_more = serializers.BooleanField()

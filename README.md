@@ -23,6 +23,142 @@ python manage.py ingest_exports --tenant <tenant> --source <source> \
 
 The service exposes `/healthz`, `/readyz`, authenticated aggregate `/status/`, and the documented authenticated APIs under `/api/v1/`. No endpoint sends outreach communications.
 
+## Stage 3 outreach export
+
+`GET /api/v1/outreach/export/` is a tenant-wide Flow export stream. It is disabled by default and requires a dedicated `flow_export` tenant membership; operator, care-manager, and agent memberships do not grant this permission. Enable it with `OUTREACH_EXPORT_ENABLED=true` only in the intended environment.
+
+Each upsert contains exactly `mbr_id`, `first_name`, `preferred_language`, `care_manager`, `open_gaps`, and `priority`. `mbr_id` is the immutable `GoldenMember.id` UUID, not the source feed's member identifier. `priority` contains the existing worklist components: risk tier, unique open-gap count, never-contacted flag, last-contact timestamp, and the worklist tie-break sequence (`mbr_id`, source slug, immutable golden ID). Tombstones contain only `mbr_id`, `deleted`, and `reason`.
+
+The PostgreSQL export ledger is tenant-scoped and ordered by a tenant sequence serialized through the tenant row lock. The response returns an opaque HMAC-signed tenant-bound cursor even at end-of-stream. Events are considered retained for 90 days. An expired cursor returns HTTP 410; the consumer must restart from a fresh export checkpoint and reconcile according to its own retention/recovery policy. The API re-checks current contact eligibility before returning every upsert, so a queued stale upsert becomes a tombstone rather than leaking an ineligible member.
+
+Existing golden members can be bootstrapped without replaying source files:
+
+```text
+OUTREACH_EXPORT_ENABLED=true python manage.py bootstrap_outreach_export
+```
+
+Ingestion merges and local contact-outcome projection updates append export events in the same database transaction. Source replay and idempotent outcome replay do not append duplicate export events. The internal `retire_merged_member` service can retire one already-resolved golden member transactionally and emit a `merged` tombstone; it does not perform identity matching or expose a merge endpoint. Retired members are excluded from lookup, worklists, and active export upserts.
+
+## State diagrams
+
+### Ingestion and authorization
+
+```mermaid
+stateDiagram-v2
+    [*] --> RequestReceived
+
+    RequestReceived --> Unauthorized: No valid token
+    RequestReceived --> TenantScopeCheck: Authenticated
+
+    TenantScopeCheck --> AccessDenied: Wrong tenant or role
+    TenantScopeCheck --> ValidatePayload: Authorized
+
+    ValidatePayload --> Quarantined: Invalid or ambiguous record
+    ValidatePayload --> FingerprintCheck: Valid record
+
+    FingerprintCheck --> DuplicateIgnored: Same fingerprint exists
+    FingerprintCheck --> MergeRecord: New record
+
+    MergeRecord --> GoldenMemberUpdated: Newer valid data
+    MergeRecord --> ExistingDataPreserved: Older or null data
+    GoldenMemberUpdated --> [*]
+    ExistingDataPreserved --> [*]
+    DuplicateIgnored --> [*]
+    Quarantined --> [*]
+    Unauthorized --> [*]
+    AccessDenied --> [*]
+```
+
+### Member outreach eligibility
+
+```mermaid
+stateDiagram-v2
+    [*] --> MemberCreated
+
+    MemberCreated --> Pending: Enrollment pending
+    MemberCreated --> Deceased: Deceased status
+    MemberCreated --> OptedOut: Do not contact
+    MemberCreated --> WrongNumber: Wrong number unresolved
+    MemberCreated --> NoChannel: No phone/channel
+    MemberCreated --> Eligible: Safe for outreach
+
+    Pending --> Blocked
+    Deceased --> Blocked
+    OptedOut --> Blocked
+    WrongNumber --> Blocked
+    NoChannel --> Blocked
+
+    Eligible --> Worklist: Has open care gap
+    Eligible --> NotInWorklist: No open care gap
+
+    Worklist --> ContactAttempt
+    ContactAttempt --> OutcomeRecorded
+
+    OutcomeRecorded --> Contacted: Reached/voicemail/no answer
+    OutcomeRecorded --> WrongNumber: Wrong number
+
+    WrongNumber --> Blocked
+    Contacted --> Eligible
+
+    Blocked --> [*]
+    NotInWorklist --> [*]
+```
+
+### Contact outcome persistence
+
+```mermaid
+stateDiagram-v2
+    [*] --> OutcomeRequest
+
+    OutcomeRequest --> Replay: Same key and same payload
+    OutcomeRequest --> Conflict: Same key, different payload
+    OutcomeRequest --> ValidateMember: New idempotency key
+
+    ValidateMember --> Rejected: Unauthorized or ineligible
+    ValidateMember --> CreateOutcome: Authorized and eligible
+
+    CreateOutcome --> UpdateProjection: Event is newest
+    CreateOutcome --> PreserveProjection: Event is older
+
+    UpdateProjection --> AuditSaved
+    PreserveProjection --> AuditSaved
+    Replay --> [*]
+    Conflict --> [*]
+    Rejected --> [*]
+    AuditSaved --> [*]
+```
+
+The overall flow is:
+
+```text
+Private export -> Validate -> Deduplicate -> Merge golden member
+    -> Check eligibility -> Prioritize worklist
+    -> Record contact outcome -> Update projection and audit history
+```
+
+## Public endpoint reference
+
+Base URL:
+
+```text
+https://silver-lake-ingestion-production.up.railway.app
+```
+
+| Path | Method | Purpose |
+| --- | --- | --- |
+| `/healthz` | GET | Confirms that the application process is running. |
+| `/readyz` | GET | Confirms that the application can connect to PostgreSQL. |
+| `/api/token/` | POST | Exchanges username/password for an API token. |
+| `/api/v1/ping/` | GET | Tests authenticated API access. |
+| `/status/` | GET | Returns aggregate counts and the latest ingestion status. |
+| `/api/v1/ingest/` | POST | Ingests validated member or claim export data. |
+| `/api/v1/members/lookup/` | POST | Looks up one authorized member by member ID and source. |
+| `/api/v1/members/search/` | POST | Searches authorized members with pagination. |
+| `/api/v1/worklist/` | POST | Returns eligible members prioritized for outreach. |
+| `/api/v1/outcomes/` | POST | Persists an idempotent contact outcome. |
+
+All paths except `/healthz` and `/readyz` require authentication. Member, worklist, and outcome responses are restricted by tenant and care-manager permissions.
+
 ## Security and assumptions
 
 Tenant and care-manager scope come from the authenticated principal. Responses are explicitly allowlisted and sensitive responses use `Cache-Control: no-store`. Source payloads, quarantine data, audit data, and credentials are not registered in the public API or ordinary logs. Higher-risk members rank first; wrong-number, opt-out, pending, deceased, missing-phone, and unavailable-channel members are excluded from outreach worklists. Claims remain evidence and never close a care gap without a supplied clinical rule. Source identity is tenant/source/mbr_id; no fuzzy demographic matching is performed.
