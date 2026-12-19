@@ -8,8 +8,13 @@ private_data/
 db.sqlite3
 
 # Python and repository metadata
+.venv/
+venv/
 __pycache__/
 *.py[cod]
+.pytest_cache/
+staticfiles/
+media/
 .git/
 .gitignore
 .dockerignore

@@ -4,7 +4,7 @@ from django.views import View
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from core.models import GoldenMember, SourceFeed, SourceRecord, TenantMembership
+from core.models import CareManager, Claim, GoldenMember, IngestionRun, QuarantineRecord, SourceFeed, SourceRecord, TenantMembership
 from core.permissions import IsMemberAccessRole, IsTenantOperator, get_single_membership
 from core.serializers import (
     MemberLookupRequestSerializer,
@@ -53,7 +53,9 @@ class IngestView(APIView):
         envelope = request.data.get("envelope")
         if record_type not in {SourceRecord.RecordType.MEMBER, SourceRecord.RecordType.CLAIM} or not isinstance(source_slug, str) or not isinstance(envelope, dict):
             return Response({"error": "invalid_request"}, status=400)
-        membership = TenantMembership.objects.filter(user=request.user, role=TenantMembership.Role.OPERATOR).select_related("tenant").first()
+        membership = get_single_membership(request.user)
+        if membership is None or membership.role != TenantMembership.Role.OPERATOR:
+            return Response({"error": "ambiguous_or_missing_tenant_scope"}, status=403)
         source = SourceFeed.objects.filter(tenant=membership.tenant, slug=source_slug, is_active=True).first()
         if source is None:
             return Response({"error": "source_not_authorized"}, status=403)
@@ -69,6 +71,34 @@ class NoStoreAPIView(APIView):
         response = super().finalize_response(request, response, *args, **kwargs)
         response["Cache-Control"] = "no-store"
         return response
+
+
+class StatusView(NoStoreAPIView):
+    """Authenticated aggregate-only operational status; never returns member data."""
+
+    permission_classes = [IsTenantOperator]
+
+    def get(self, request):
+        membership = get_single_membership(request.user)
+        if membership is None or membership.role != TenantMembership.Role.OPERATOR:
+            return Response({"error": "ambiguous_or_missing_tenant_scope"}, status=403)
+        tenant = membership.tenant
+        last_run = IngestionRun.objects.filter(tenant=tenant).order_by("-started_at").first()
+        return Response({
+            "counts": {
+                "members": GoldenMember.objects.filter(tenant=tenant).count(),
+                "care_managers": CareManager.objects.filter(tenant=tenant).count(),
+                "claims": Claim.objects.filter(tenant=tenant).count(),
+                "outcomes": tenant.contact_outcomes.count(),
+                "ingestion_runs": IngestionRun.objects.filter(tenant=tenant).count(),
+                "quarantine_records": QuarantineRecord.objects.filter(tenant=tenant).count(),
+            },
+            "last_ingestion": None if last_run is None else {
+                "status": last_run.status,
+                "started_at": last_run.started_at,
+                "finished_at": last_run.finished_at,
+            },
+        })
 
 
 def member_response_data(member):
@@ -202,7 +232,7 @@ class OutcomeView(NoStoreAPIView):
             return Response({"error": "ambiguous_or_missing_tenant_scope"}, status=403)
         if membership.role not in {TenantMembership.Role.CARE_MANAGER, TenantMembership.Role.AGENT} or membership.care_manager_id is None:
             return Response({"error": "care_manager_scope_required"}, status=403)
-        source = SourceFeed.objects.filter(tenant=membership.tenant, slug=serializer.validated_data["source"], is_active=True).first()
+        source = SourceFeed.objects.filter(tenant=membership.tenant, slug=serializer.validated_data["source"]).first()
         if source is None:
             return Response({"error": "source_not_found"}, status=404)
         values = serializer.validated_data

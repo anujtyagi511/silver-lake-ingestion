@@ -101,6 +101,9 @@ def persist_outcome(*, membership, actor, source, mbr_id, outcome, occurred_at, 
                 return _response_event(existing_member, existing_source, existing.outcome, existing.occurred_at, existing.channel, "replayed", existing.pk)
             raise OutcomeWriteError("idempotency_key_conflict")
 
+        if not source.is_active:
+            raise OutcomeWriteError("source_not_found", status=404)
+
         member_qs = GoldenMember.objects.select_for_update().select_related("source_feed", "care_manager").filter(
             tenant=tenant, source_feed=source, mbr_id=mbr_id, care_manager_id=membership.care_manager_id,
         )

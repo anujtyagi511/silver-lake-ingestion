@@ -57,6 +57,35 @@ class PhaseOneTests(TestCase):
         self.assertEqual(allowed.status_code, 200)
         self.assertEqual(allowed.json(), {"status": "ok"})
 
+    def test_status_requires_operator_and_returns_aggregate_counts_only(self):
+        denied = self.client.get(reverse("status"))
+        self.assertEqual(denied.status_code, 401)
+        tenant = Tenant.objects.create(slug="status-alpha")
+        source = SourceFeed.objects.create(tenant=tenant, slug="northstar", display_name="Northstar")
+        manager = CareManager.objects.create(tenant=tenant, name="Status Manager")
+        user = User.objects.create_user(username="status-operator", password="invented-password")
+        TenantMembership.objects.create(user=user, tenant=tenant, role=TenantMembership.Role.OPERATOR)
+        Token.objects.create(user=user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.get(user=user).key}")
+        IngestionRun.objects.create(tenant=tenant, source_feed=source, status=IngestionRun.Status.COMPLETED)
+        GoldenMember.objects.create(
+            tenant=tenant, source_feed=source, care_manager=manager, mbr_id="status-member",
+            first_name="Invented", last_name="Status", birth_year=1980, sex="F", phone="5550009999",
+            preferred_language="en", risk_tier=2, open_gaps=["EED"],
+            contact_prefs={"do_not_contact": False, "phone": True, "sms": False}, enrollment_status="active",
+        )
+        response = self.client.get(reverse("status"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "no-store")
+        payload = response.json()
+        self.assertEqual(set(payload), {"counts", "last_ingestion"})
+        self.assertEqual(set(payload["counts"]), {
+            "members", "care_managers", "claims", "outcomes", "ingestion_runs", "quarantine_records",
+        })
+        self.assertEqual(payload["counts"]["members"], 1)
+        self.assertEqual(payload["last_ingestion"]["status"], "completed")
+        self.assertNotIn("status-member", response.content.decode())
+
 
 class ModelTests(TestCase):
     def setUp(self):
@@ -586,6 +615,16 @@ class OutcomeApiTests(TestCase):
         self.assertEqual(first.status_code, 200)
         self.member.contact_prefs = {"do_not_contact": True, "phone": True, "sms": False}
         self.member.save()
+        replay = self.post_outcome()
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json()["status"], "replayed")
+        self.assertEqual(ContactOutcome.objects.count(), 1)
+
+    def test_replay_is_acknowledged_after_source_is_deactivated(self):
+        first = self.post_outcome()
+        self.assertEqual(first.status_code, 200)
+        self.feed.is_active = False
+        self.feed.save(update_fields=["is_active"])
         replay = self.post_outcome()
         self.assertEqual(replay.status_code, 200)
         self.assertEqual(replay.json()["status"], "replayed")
