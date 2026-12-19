@@ -1,6 +1,7 @@
 import os
 
 from django.contrib.auth.models import User
+from django.core.management import call_command
 from django.core.management.base import BaseCommand, CommandError
 from rest_framework.authtoken.models import Token
 
@@ -11,6 +12,7 @@ class Command(BaseCommand):
     help = "Provision private, idempotent reviewer access from environment configuration."
 
     def handle(self, *args, **options):
+        call_command("migrate", interactive=False, verbosity=0)
         required = (
             "BOOTSTRAP_TENANT_SLUG", "BOOTSTRAP_SOURCE_SLUG", "BOOTSTRAP_OPERATOR_USERNAME",
             "BOOTSTRAP_OPERATOR_PASSWORD", "BOOTSTRAP_OPERATOR_TOKEN", "BOOTSTRAP_CARE_USERNAME",
