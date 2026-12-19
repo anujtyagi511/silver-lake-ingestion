@@ -155,6 +155,21 @@ Accountable storage for invalid, ambiguous, or failed source rows.
 - Optional `payload`, `review_status`, `created_at`
 - Indexes: `(tenant_id, review_status)`, `(tenant_id, created_at DESC)`
 
+### `core_outreachexportevent`
+
+Durable, ordered tenant event ledger for the Stage 3 Flow export.
+
+- `tenant_id`, tenant-scoped `sequence`, `event_key`
+- `kind` — `upsert` or `tombstone`
+- `golden_member_id` — immutable golden-member UUID when available
+- `mbr_id` — exported immutable golden-member ID string
+- `payload` — strictly allowlisted upsert or tombstone JSON
+- `created_at`
+- Unique: `(tenant_id, sequence)` and `(tenant_id, event_key)`
+- Indexes: `(tenant_id, sequence)`, `(tenant_id, created_at)`
+
+The tenant row is locked while assigning a sequence, so event-producing transactions serialize their committed order. Cursors are HMAC-signed with Django's secret key and include the tenant UUID, position, and high-water mark. The export service applies a 90-day retention window when reading events.
+
 ## Tenant integrity
 
 Foreign keys prevent deletion of referenced business records with `PROTECT`. Model validation also checks that source feeds, care managers, ingestion runs, source records, members, claims, outcomes, audits, and quarantine records all belong to the same tenant. Tenant identity and care-manager scope are derived from the authenticated membership, never from an untrusted request field.
