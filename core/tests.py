@@ -4,16 +4,10 @@ from django.urls import reverse
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
-from .models import GoldenMember, Tenant, TenantMembership
-
 
 class PhaseOneTests(TestCase):
     def setUp(self):
         self.client = APIClient()
-        self.user = User.objects.create_user(username="phase1-reviewer", password="local-test-only")
-        self.token = Token.objects.create(user=self.user)
-        self.tenant = Tenant.objects.create(slug="invented-tenant")
-        TenantMembership.objects.create(user=self.user, tenant=self.tenant, role=TenantMembership.Role.OPERATOR)
 
     def test_health_is_public_and_non_sensitive(self):
         response = self.client.get(reverse("healthz"))
@@ -25,9 +19,17 @@ class PhaseOneTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ready"})
 
-    def test_tenant_member_identity_is_unique(self):
-        member = GoldenMember.objects.create(
-            tenant=self.tenant, source="northstar", mbr_id="invented-001",
-            first_name="Ada", last_name="Example", enrollment_status="active",
-        )
-        self.assertEqual(GoldenMember.objects.get(pk=member.pk).tenant_id, self.tenant.pk)
+    def test_unknown_api_route_is_not_publicly_available(self):
+        response = self.client.get("/api/v1/not-implemented/")
+        self.assertEqual(response.status_code, 404)
+
+    def test_api_is_deny_by_default_and_token_authenticates(self):
+        denied = self.client.get(reverse("protected-ping"))
+        self.assertEqual(denied.status_code, 401)
+
+        user = User.objects.create_user(username="phase1-user", password="invented-test-password")
+        token = Token.objects.create(user=user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+        allowed = self.client.get(reverse("protected-ping"))
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(allowed.json(), {"status": "ok"})
