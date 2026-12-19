@@ -306,3 +306,116 @@ class IngestionConcurrencyTests(TransactionTestCase):
         self.assertEqual(GoldenMember.objects.filter(tenant=self.tenant).count(), 1)
         self.assertEqual(SourceRecord.objects.filter(tenant=self.tenant).count(), 1)
         self.assertEqual(sum(result.duplicate for result in results), 1)
+
+
+class MemberApiTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.tenant = Tenant.objects.create(slug="api-alpha")
+        self.other_tenant = Tenant.objects.create(slug="api-beta")
+        self.feed = SourceFeed.objects.create(tenant=self.tenant, slug="northstar", display_name="Northstar")
+        self.other_feed = SourceFeed.objects.create(tenant=self.other_tenant, slug="northstar", display_name="Northstar")
+        self.manager_a = CareManager.objects.create(tenant=self.tenant, name="Manager A")
+        self.manager_b = CareManager.objects.create(tenant=self.tenant, name="Manager B")
+        self.other_manager = CareManager.objects.create(tenant=self.other_tenant, name="Manager Other")
+        self.operator = User.objects.create_user(username="api-operator", password="invented-password")
+        TenantMembership.objects.create(user=self.operator, tenant=self.tenant, role=TenantMembership.Role.OPERATOR)
+        self.care_user = User.objects.create_user(username="api-care", password="invented-password")
+        TenantMembership.objects.create(user=self.care_user, tenant=self.tenant, role=TenantMembership.Role.CARE_MANAGER, care_manager=self.manager_a)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.operator).key}")
+
+    def make_member(self, *, tenant=None, feed=None, manager=None, mbr_id="api-member-001", status="active", prefs=None, phone="5550001111", outcome=None):
+        return GoldenMember.objects.create(
+            tenant=tenant or self.tenant,
+            source_feed=feed or self.feed,
+            care_manager=manager or self.manager_a,
+            mbr_id=mbr_id,
+            first_name="Invented",
+            last_name="Response",
+            birth_year=1984,
+            sex="F",
+            phone=phone,
+            preferred_language="en",
+            risk_tier=3,
+            open_gaps=["EED"],
+            last_contact_at=django_timezone.now() if outcome else None,
+            last_contact_outcome=outcome,
+            contact_prefs=prefs or {"do_not_contact": False, "phone": True, "sms": False},
+            enrollment_status=status,
+        )
+
+    def authenticate_care_manager(self):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.care_user).key}")
+
+    def test_authorized_lookup_has_allowlist_eligibility_and_no_store(self):
+        self.make_member()
+        response = self.client.post(reverse("member-lookup"), {"mbr_id": "api-member-001"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "no-store")
+        payload = response.json()
+        self.assertEqual(set(payload), {
+            "mbr_id", "source", "first_name", "last_name", "birth_year", "sex", "phone",
+            "preferred_language", "risk_tier", "open_gaps", "care_manager", "last_contact_at",
+            "last_contact_outcome", "enrollment_status", "contact_eligibility",
+        })
+        self.assertNotIn("payload", payload)
+        self.assertNotIn("fingerprint", payload)
+        self.assertNotIn("field_provenance", payload)
+        self.assertTrue(payload["contact_eligibility"]["eligible_for_outreach"])
+
+    def test_unknown_and_cross_tenant_lookup_are_scoped_not_found(self):
+        self.make_member(tenant=self.other_tenant, feed=self.other_feed, manager=self.other_manager, mbr_id="other-tenant-member")
+        for mbr_id in ("missing-member", "other-tenant-member"):
+            response = self.client.post(reverse("member-lookup"), {"mbr_id": mbr_id}, format="json")
+            self.assertEqual(response.status_code, 404)
+            self.assertEqual(response.json(), {"error": "member_not_found"})
+            self.assertNotIn("other-tenant-member", response.content.decode())
+
+    def test_care_manager_cannot_access_another_manager(self):
+        self.make_member(manager=self.manager_b, mbr_id="manager-b-member")
+        self.authenticate_care_manager()
+        lookup = self.client.post(reverse("member-lookup"), {"mbr_id": "manager-b-member"}, format="json")
+        self.assertEqual(lookup.status_code, 404)
+        search = self.client.post(reverse("member-search"), {"care_manager": "Manager B"}, format="json")
+        self.assertEqual(search.status_code, 403)
+        self.assertEqual(search.json(), {"error": "care_manager_scope_forbidden"})
+
+    def test_search_filters_and_paginates_deterministically(self):
+        self.make_member()
+        self.make_member(mbr_id="api-member-002")
+        self.make_member(manager=self.manager_b, mbr_id="api-member-003")
+        response = self.client.post(reverse("member-search"), {"care_manager": "Manager A", "page": 1, "page_size": 1}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "no-store")
+        payload = response.json()
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual(payload["page"], 1)
+        self.assertEqual(payload["page_size"], 1)
+        self.assertEqual(len(payload["results"]), 1)
+        self.assertEqual(payload["results"][0]["mbr_id"], "api-member-001")
+        self.assertEqual(set(payload["results"][0]), set(response.json()["results"][0]))
+        invalid = self.client.post(reverse("member-search"), {"page_size": 101}, format="json")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.json(), {"error": "invalid_request"})
+
+    def test_eligibility_reasons_cover_safety_blocks(self):
+        cases = [
+            ("blocked-optout", "active", {"do_not_contact": True, "phone": True, "sms": False}, "5550001", None, "do_not_contact"),
+            ("blocked-deceased", "deceased", {"do_not_contact": False, "phone": True, "sms": False}, "5550002", None, "deceased"),
+            ("blocked-pending", "pending", {"do_not_contact": False, "phone": True, "sms": False}, "5550003", None, "pending_enrollment"),
+            ("blocked-phone", "active", {"do_not_contact": False, "phone": True, "sms": False}, "", None, "missing_phone"),
+            ("blocked-wrong-number", "active", {"do_not_contact": False, "phone": True, "sms": False}, "5550004", "wrong_number", "wrong_number_unverified"),
+        ]
+        for mbr_id, status, prefs, phone, outcome, reason in cases:
+            self.make_member(mbr_id=mbr_id, status=status, prefs=prefs, phone=phone, outcome=outcome)
+            response = self.client.post(reverse("member-lookup"), {"mbr_id": mbr_id}, format="json")
+            self.assertEqual(response.status_code, 200)
+            eligibility = response.json()["contact_eligibility"]
+            self.assertFalse(eligibility["eligible_for_outreach"])
+            self.assertIn(reason, eligibility["blocking_reasons"])
+
+    def test_unauthenticated_access_is_denied_and_errors_are_sanitized(self):
+        self.client.force_authenticate(user=None)
+        response = self.client.post(reverse("member-lookup"), {"mbr_id": "secret-sentinel"}, format="json")
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn("secret-sentinel", response.content.decode())
